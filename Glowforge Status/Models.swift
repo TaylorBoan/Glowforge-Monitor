@@ -31,7 +31,7 @@ struct GlowforgeMachine: Decodable, Identifiable {
         displayNameRaw  = try c.decodeIfPresent(String.self,  forKey: .displayNameRaw)
         activity        = try c.decodeIfPresent(MachineActivity.self, forKey: .activity)
 
-        if let tr = activity?.timeRemaining, tr > 0 {
+        if let tr = activity?.effectiveTimeRemaining, tr > 0 {
             estimatedFinishDate = Date().addingTimeInterval(tr)
         } else {
             estimatedFinishDate = nil
@@ -45,7 +45,7 @@ struct GlowforgeMachine: Decodable, Identifiable {
     var machineState: MachineState {
         let s = (activity?.status ?? activity?.state ?? "").lowercased()
         switch s {
-        case "printing":    return .printing
+        case "printing", "printing_slice": return .printing
         case "idle":        return .idle
         case "ready":       return .ready
         case "paused":      return .paused
@@ -62,8 +62,8 @@ struct GlowforgeMachine: Decodable, Identifiable {
             return max(0, finish.timeIntervalSince(now))
         }
         // Fallback: derive from duration + started_at when time_remaining was absent
-        if let dur = activity?.duration,
-           let startStr = activity?.startedAt,
+        if let dur = activity?.effectiveDuration,
+           let startStr = activity?.effectiveStartedAt,
            let start = ISO8601DateFormatter().date(from: startStr) {
             return max(0, dur - now.timeIntervalSince(start))
         }
@@ -72,7 +72,7 @@ struct GlowforgeMachine: Decodable, Identifiable {
 
     func printProgress(at now: Date = Date()) -> Double? {
         guard let remaining = secondsRemaining(at: now),
-              let duration = activity?.duration, duration > 0 else { return nil }
+              let duration = activity?.effectiveDuration, duration > 0 else { return nil }
         return max(0, min(1, (duration - remaining) / duration))
     }
 
@@ -95,20 +95,58 @@ struct GlowforgeMachine: Decodable, Identifiable {
 // MARK: - Activity (nested inside each machine)
 
 struct MachineActivity: Decodable {
+    let type: String?
     let status: String?
     let state: String?
     let timeRemaining: Double?
     let duration: Double?
     let startedAt: String?
     let title: String?
+    let currentSlice: CurrentSlice?
 
     enum CodingKeys: String, CodingKey {
+        case type
         case status
         case state
         case timeRemaining = "time_remaining"
         case duration
         case startedAt = "started_at"
         case title
+        case currentSlice = "current_slice"
+    }
+
+    var isPassthrough: Bool { type == "passthrough_print" }
+
+    var effectiveTimeRemaining: Double? {
+        isPassthrough ? currentSlice?.print?.timeRemaining : timeRemaining
+    }
+
+    var effectiveDuration: Double? {
+        isPassthrough ? currentSlice?.print?.duration : duration
+    }
+
+    var effectiveStartedAt: String? {
+        isPassthrough ? currentSlice?.print?.startedAt : startedAt
+    }
+}
+
+// MARK: - Passthrough slice data
+
+struct CurrentSlice: Decodable {
+    let print: SlicePrint?
+}
+
+struct SlicePrint: Decodable {
+    let status: String?
+    let duration: Double?
+    let timeRemaining: Double?
+    let startedAt: String?
+
+    enum CodingKeys: String, CodingKey {
+        case status
+        case duration
+        case timeRemaining = "time_remaining"
+        case startedAt = "started_at"
     }
 }
 
