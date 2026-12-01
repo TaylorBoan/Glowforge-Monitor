@@ -1,6 +1,7 @@
 import Foundation
 import WebKit
 import Observation
+import Security
 
 // MARK: - Errors
 
@@ -47,7 +48,9 @@ final class GlowforgeService {
             let result = try await fetchMachinesFromAPI()
             machines = result
             isAuthenticated = true
-            lastUpdated = Date()
+            let observedAt = Date()
+            lastUpdated = observedAt
+            Task { await OperationsPrintFeed.publish(result, observedAt: observedAt) }
             errorMessage = nil
             startPolling()
         } catch GlowforgeError.notAuthenticated {
@@ -139,5 +142,74 @@ final class GlowforgeService {
     private func stopPolling() {
         pollingTask?.cancel()
         pollingTask = nil
+    }
+}
+
+
+/// Reuses the signed-in vendor data. Only machine telemetry leaves this app.
+private enum OperationsPrintFeed {
+    static let endpoint = URL(string: "https://iqfhvwzmpgrorsbpbenx.supabase.co/functions/v1/print-telemetry")!
+    static let machineIDs = ["cito":"cito", "gueroforge":"gueroforge", "pedroforge":"pedroforge"]
+
+    private static func credential() -> String? {
+        if let configured = ProcessInfo.processInfo.environment["MARO_GLOWFORGE_PRINT_FEED_KEY"], !configured.isEmpty {
+            return configured
+        }
+        let query: [String:Any] = [kSecClass as String:kSecClassGenericPassword,
+            kSecAttrService as String:"com.maroatlas.operations.glowforge-feed",
+            kSecAttrAccount as String:NSUserName(),kSecReturnData as String:true,kSecMatchLimit as String:kSecMatchLimitOne]
+        var result: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary,&result)==errSecSuccess, let data = result as? Data else { return nil }
+        return String(data:data,encoding:.utf8)
+    }
+
+    static func publish(_ machines: [GlowforgeMachine], observedAt: Date) async {
+        guard let secret = credential() else { return }
+        let groups = Dictionary(grouping:machines,by:{ $0.displayName.lowercased() })
+        let timestamp = ISO8601DateFormatter().string(from:observedAt)
+        let session = URLSession(configuration:.ephemeral)
+        defer { session.finishTasksAndInvalidate() }
+        for (name,id) in machineIDs {
+            guard let matches = groups[name], matches.count==1, let machine = matches.first else { continue }
+            let state: String
+            switch machine.machineState {
+            case .idle: state="available"
+            case .ready: state="preparing"
+            case .printing: state="printing"
+            case .paused: state="paused"
+            case .cooling: state="cooling"
+            case .calibrating: state="preparing"
+            case .offline: state="offline"
+            case .unknown: state="unknown"
+            }
+            let title = machine.printTitle ?? ""
+            let marker = title.range(of:"^OpsPrint [a-f0-9-]{36}$",options:[.regularExpression,.caseInsensitive]).flatMap { _ in
+                UUID(uuidString:String(title.dropFirst("OpsPrint ".count)))?.uuidString.lowercased()
+            }
+            var observation: [String:Any] = ["type":"observation","machine":id,"state":state,"observed_at":timestamp]
+            // The identifier is enough to correlate our own design. Private customer titles stay on this Mac.
+            if let marker { observation["preparation_key"] = marker }
+            if ["printing","paused"].contains(state), let duration=machine.secondsRemaining(at:observedAt),
+               duration.isFinite, duration>=0, duration<=86_400 {
+                observation["remaining_seconds"] = Int(duration.rounded(.up))
+                observation["remaining_kind"] = machine.activity?.effectiveTimeRemaining != nil ? "reported" : "estimated"
+            }
+            await post(observation,secret:secret,session:session)
+            if state=="preparing",let marker,let estimate=machine.activity?.effectiveDuration,
+               estimate.isFinite,estimate>=1,estimate<=86_400 {
+                await post(["type":"estimate","machine":id,"preparation_key":marker,"seconds":Int(estimate.rounded(.up))],
+                    secret:secret,session:session)
+            }
+        }
+    }
+
+    private static func post(_ message: [String:Any], secret: String, session: URLSession) async {
+        guard let bytes = try? JSONSerialization.data(withJSONObject:message) else { return }
+        var request = URLRequest(url:endpoint)
+        request.httpMethod = "POST"; request.httpBody = bytes; request.timeoutInterval = 8
+        request.setValue("application/json",forHTTPHeaderField:"Content-Type")
+        request.setValue("glowforge",forHTTPHeaderField:"x-print-source")
+        request.setValue("Bearer "+secret,forHTTPHeaderField:"Authorization")
+        _ = try? await session.data(for:request)
     }
 }
