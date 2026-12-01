@@ -2,9 +2,10 @@ import Foundation
 import WebKit
 import Observation
 import Security
-import OSLog
 
-private let collectorLog = Logger(subsystem:"com.maroatlas.operations.glowforge-feed",category:"collector")
+private func collectorDiagnostic(_ message: String) {
+    try? FileHandle.standardError.write(contentsOf: Data((message + "\n").utf8))
+}
 
 // MARK: - Errors
 
@@ -50,7 +51,7 @@ final class GlowforgeService {
         do {
             let result = try await fetchMachinesFromAPI()
             machines = result
-            collectorLog.info("Signed-in Glowforge poll returned \(result.count, privacy: .public) machine records.")
+            collectorDiagnostic("Signed-in Glowforge poll returned \(result.count) machine records.")
             isAuthenticated = true
             let observedAt = Date()
             lastUpdated = observedAt
@@ -58,12 +59,12 @@ final class GlowforgeService {
             errorMessage = nil
             startPolling()
         } catch GlowforgeError.notAuthenticated {
-            collectorLog.notice("Glowforge sign-in is required for this user’s collector session.")
+            collectorDiagnostic("Glowforge sign-in is required for this user’s collector session.")
             isAuthenticated = false
             machines = []
             stopPolling()
         } catch {
-            collectorLog.error("Glowforge polling failed: \(String(describing: type(of:error)), privacy: .public).")
+            collectorDiagnostic("Glowforge polling failed: \(String(describing: type(of:error))).")
             errorMessage = error.localizedDescription
         }
     }
@@ -170,7 +171,7 @@ private enum OperationsPrintFeed {
     }
 
     static func publish(_ machines: [GlowforgeMachine], observedAt: Date) async {
-        guard let secret = credential() else { collectorLog.notice("Operations credential is unavailable."); return }
+        guard let secret = credential() else { collectorDiagnostic("Operations credential is unavailable."); return }
         let groups = Dictionary(grouping:machines,by:{ $0.displayName.lowercased() })
         let timestamp = ISO8601DateFormatter().string(from:observedAt)
         let session = URLSession(configuration:.ephemeral)
@@ -219,10 +220,10 @@ private enum OperationsPrintFeed {
         do {
             let (_,response) = try await session.data(for:request)
             if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-                collectorLog.error("Operations rejected a collector event with HTTP \(http.statusCode, privacy: .public).")
+                collectorDiagnostic("Operations rejected a collector event with HTTP \(http.statusCode).")
             }
         } catch {
-            collectorLog.error("The Operations collector endpoint could not be reached.")
+            collectorDiagnostic("The Operations collector endpoint could not be reached.")
         }
     }
 }
