@@ -43,7 +43,9 @@ struct GlowforgeMachine: Decodable, Identifiable {
     var displayName: String { displayNameRaw ?? serial }
 
     var machineState: MachineState {
-        let s = (activity?.status ?? activity?.state ?? "").lowercased()
+        let status = activity?.status?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let state = activity?.state?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let s = (status.isEmpty ? state : status).lowercased()
         switch s {
         case "printing", "printing_slice": return .printing
         case "idle":        return .idle
@@ -52,7 +54,6 @@ struct GlowforgeMachine: Decodable, Identifiable {
         case "cooling":     return .cooling
         case "calibrating": return .calibrating
         case "offline":     return .offline
-        case "":            return .offline
         default:            return .unknown
         }
     }

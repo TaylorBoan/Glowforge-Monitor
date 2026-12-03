@@ -194,6 +194,7 @@ private enum OperationsPrintFeed {
                 UUID(uuidString:String(title.dropFirst("OpsPrint ".count)))?.uuidString.lowercased()
             }
             var observation: [String:Any] = ["type":"observation","machine":id,"state":state,"observed_at":timestamp]
+            if state == "offline" { observation["offline_confirmed"] = true }
             // The identifier is enough to correlate our own design. Private customer titles stay on this Mac.
             if let marker { observation["preparation_key"] = marker }
             if ["printing","paused"].contains(state), let duration=machine.secondsRemaining(at:observedAt),
