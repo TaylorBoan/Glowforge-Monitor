@@ -160,6 +160,7 @@ private enum OperationsPrintFeed {
     // The Studio display expires telemetry at 90 seconds. At a 30-second poll
     // cadence, the next unchanged report is normally sent after 60 seconds.
     private static var lastIdleReport: [String: (state: String, at: Date)] = [:]
+    private static var legacyPausedUntil = Date.distantPast
     static let endpoint = URL(string: "https://iqfhvwzmpgrorsbpbenx.supabase.co/functions/v1/print-telemetry")!
     static let machineIDs = ["cito":"cito", "gueroforge":"gueroforge", "pedroforge":"pedroforge"]
 
@@ -176,12 +177,14 @@ private enum OperationsPrintFeed {
     }
 
     static func publish(_ machines: [GlowforgeMachine], observedAt: Date) async {
+        guard Date() >= legacyPausedUntil else { return }
         guard let secret = credential() else { collectorDiagnostic("Operations credential is unavailable."); return }
         let groups = Dictionary(grouping:machines,by:{ $0.displayName.lowercased() })
         let timestamp = ISO8601DateFormatter().string(from:observedAt)
         let session = URLSession(configuration:.ephemeral)
         defer { session.finishTasksAndInvalidate() }
         for (name,id) in machineIDs {
+            if Date() < legacyPausedUntil { break }
             guard let matches = groups[name], matches.count==1, let machine = matches.first else { continue }
             let state: String
             switch machine.machineState {
@@ -216,6 +219,7 @@ private enum OperationsPrintFeed {
             if await post(observation, secret: secret, session: session), idle {
                 lastIdleReport[id] = (state, observedAt)
             }
+            if Date() < legacyPausedUntil { break }
             if state=="preparing",let marker,let estimate=machine.activity?.effectiveDuration,
                estimate.isFinite,estimate>=1,estimate<=86_400 {
                 await post(["type":"estimate","machine":id,"preparation_key":marker,"seconds":Int(estimate.rounded(.up))],
@@ -235,6 +239,10 @@ private enum OperationsPrintFeed {
         do {
             let (_,response) = try await session.data(for:request)
             guard let http = response as? HTTPURLResponse else { return false }
+            if http.statusCode == 204 {
+                legacyPausedUntil = Date().addingTimeInterval(6 * 60 * 60)
+                return false
+            }
             if !(200..<300).contains(http.statusCode) {
                 collectorDiagnostic("Operations rejected a collector event with HTTP \(http.statusCode).")
                 return false
