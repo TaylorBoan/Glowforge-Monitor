@@ -46,6 +46,7 @@ final class GlowforgeService {
     // MARK: - Public API
 
     func checkAuth() async {
+        guard !isLoading else { return }
         isLoading = true
         defer { isLoading = false }
         do {
@@ -55,7 +56,7 @@ final class GlowforgeService {
             isAuthenticated = true
             let observedAt = Date()
             lastUpdated = observedAt
-            Task { await OperationsPrintFeed.publish(result, observedAt: observedAt) }
+            await OperationsPrintFeed.publish(result, observedAt: observedAt)
             errorMessage = nil
             startPolling()
         } catch GlowforgeError.notAuthenticated {
@@ -154,7 +155,11 @@ final class GlowforgeService {
 
 
 /// Reuses the signed-in vendor data. Only machine telemetry leaves this app.
+@MainActor
 private enum OperationsPrintFeed {
+    // The Studio display expires telemetry at 90 seconds. At a 30-second poll
+    // cadence, the next unchanged report is normally sent after 60 seconds.
+    private static var lastIdleReport: [String: (state: String, at: Date)] = [:]
     static let endpoint = URL(string: "https://iqfhvwzmpgrorsbpbenx.supabase.co/functions/v1/print-telemetry")!
     static let machineIDs = ["cito":"cito", "gueroforge":"gueroforge", "pedroforge":"pedroforge"]
 
@@ -202,7 +207,15 @@ private enum OperationsPrintFeed {
                 observation["remaining_seconds"] = Int(duration.rounded(.up))
                 observation["remaining_kind"] = machine.activity?.effectiveTimeRemaining != nil ? "reported" : "estimated"
             }
-            await post(observation,secret:secret,session:session)
+            let idle = marker == nil && ["available", "offline", "unknown"].contains(state)
+            if idle, let last = lastIdleReport[id], last.state == state {
+                let age = observedAt.timeIntervalSince(last.at)
+                if age >= 0 && age < 50 { continue }
+            }
+            lastIdleReport.removeValue(forKey: id)
+            if await post(observation, secret: secret, session: session), idle {
+                lastIdleReport[id] = (state, observedAt)
+            }
             if state=="preparing",let marker,let estimate=machine.activity?.effectiveDuration,
                estimate.isFinite,estimate>=1,estimate<=86_400 {
                 await post(["type":"estimate","machine":id,"preparation_key":marker,"seconds":Int(estimate.rounded(.up))],
@@ -211,8 +224,9 @@ private enum OperationsPrintFeed {
         }
     }
 
-    private static func post(_ message: [String:Any], secret: String, session: URLSession) async {
-        guard let bytes = try? JSONSerialization.data(withJSONObject:message) else { return }
+    @discardableResult
+    private static func post(_ message: [String:Any], secret: String, session: URLSession) async -> Bool {
+        guard let bytes = try? JSONSerialization.data(withJSONObject:message) else { return false }
         var request = URLRequest(url:endpoint)
         request.httpMethod = "POST"; request.httpBody = bytes; request.timeoutInterval = 8
         request.setValue("application/json",forHTTPHeaderField:"Content-Type")
@@ -220,11 +234,15 @@ private enum OperationsPrintFeed {
         request.setValue("Bearer "+secret,forHTTPHeaderField:"Authorization")
         do {
             let (_,response) = try await session.data(for:request)
-            if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            guard let http = response as? HTTPURLResponse else { return false }
+            if !(200..<300).contains(http.statusCode) {
                 collectorDiagnostic("Operations rejected a collector event with HTTP \(http.statusCode).")
+                return false
             }
+            return true
         } catch {
             collectorDiagnostic("The Operations collector endpoint could not be reached.")
+            return false
         }
     }
 }
